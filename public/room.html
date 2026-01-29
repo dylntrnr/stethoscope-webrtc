@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Stethoscope Stream</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #0a0a0a;
+      color: #fff;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    header {
+      padding: 20px;
+      text-align: center;
+      width: 100%;
+      background: #111;
+      border-bottom: 1px solid #222;
+    }
+
+    h1 {
+      font-size: 1.4em;
+      font-weight: 500;
+      color: #4fc3f7;
+    }
+
+    .subtitle {
+      font-size: 0.85em;
+      color: #666;
+      margin-top: 4px;
+    }
+
+    .status {
+      margin-top: 8px;
+      font-size: 0.9em;
+      color: #aaa;
+    }
+
+    .status .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    .dot.live { background: #4caf50; }
+    .dot.waiting { background: #ff9800; }
+    .dot.off { background: #f44336; }
+
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      width: 100%;
+      max-width: 900px;
+    }
+
+    video {
+      width: 100%;
+      max-height: 70vh;
+      background: #111;
+      border-radius: 12px;
+      border: 1px solid #222;
+    }
+
+    .controls {
+      margin-top: 16px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    select, button {
+      padding: 10px 16px;
+      border-radius: 8px;
+      border: 1px solid #333;
+      background: #1a1a1a;
+      color: #fff;
+      font-size: 0.9em;
+      cursor: pointer;
+    }
+
+    button {
+      background: #4fc3f7;
+      color: #000;
+      font-weight: 600;
+      border: none;
+    }
+
+    button:hover { background: #29b6f6; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .share-link {
+      margin-top: 16px;
+      padding: 12px 20px;
+      background: #1a1a1a;
+      border: 1px solid #333;
+      border-radius: 8px;
+      font-size: 0.85em;
+      color: #aaa;
+      text-align: center;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    .share-link:hover { background: #222; }
+    .share-link.copied { background: #1b5e20; color: #81c784; border-color: #4caf50; }
+
+    .viewer-msg {
+      font-size: 1.1em;
+      color: #888;
+      text-align: center;
+      padding: 60px 20px;
+    }
+
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🩺 Stethoscope Stream</h1>
+    <div class="subtitle" id="roomLabel"></div>
+    <div class="status" id="status">
+      <span class="dot waiting"></span> Connecting...
+    </div>
+  </header>
+
+  <main>
+    <video id="video" autoplay playsinline muted></video>
+
+    <!-- Broadcaster controls -->
+    <div id="broadcasterControls" class="controls hidden">
+      <select id="deviceSelect"></select>
+      <button id="startBtn">Start Broadcasting</button>
+    </div>
+
+    <div id="shareLink" class="share-link hidden" onclick="copyLink()">
+      📋 Click to copy share link
+    </div>
+
+    <!-- Viewer message -->
+    <div id="viewerMsg" class="viewer-msg hidden">
+      Waiting for broadcaster to start...
+    </div>
+  </main>
+
+  <script>
+    const roomId = window.location.pathname.slice(1);
+    document.getElementById('roomLabel').textContent = `Room: ${roomId}`;
+
+    let ws;
+    let role = null;
+    let localStream = null;
+    const peerConnections = new Map(); // viewerId -> RTCPeerConnection
+
+    const config = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ]
+    };
+
+    // --- WebSocket ---
+    function connect() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}`);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'join', roomId }));
+      };
+
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        handleSignal(msg);
+      };
+
+      ws.onclose = () => {
+        setStatus('off', 'Disconnected. Refresh to reconnect.');
+      };
+    }
+
+    async function handleSignal(msg) {
+      switch (msg.type) {
+        case 'role':
+          role = msg.role;
+          if (role === 'broadcaster') {
+            setupBroadcaster();
+          } else {
+            setupViewer();
+          }
+          break;
+
+        case 'viewer-joined':
+          if (role === 'broadcaster' && localStream) {
+            createOfferForViewer(msg.viewerId);
+          }
+          break;
+
+        case 'viewer-left':
+          if (peerConnections.has(msg.viewerId)) {
+            peerConnections.get(msg.viewerId).close();
+            peerConnections.delete(msg.viewerId);
+          }
+          break;
+
+        case 'offer':
+          if (role === 'viewer') {
+            handleOffer(msg);
+          }
+          break;
+
+        case 'answer':
+          if (role === 'broadcaster' && msg.viewerId !== undefined) {
+            const pc = peerConnections.get(msg.viewerId);
+            if (pc) {
+              await pc.setRemoteDescription(new RTCSessionDescription(msg));
+            }
+          }
+          break;
+
+        case 'ice-candidate':
+          if (role === 'broadcaster' && msg.viewerId !== undefined) {
+            const pc = peerConnections.get(msg.viewerId);
+            if (pc && msg.candidate) {
+              await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            }
+          } else if (role === 'viewer') {
+            if (viewerPC && msg.candidate) {
+              await viewerPC.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            }
+          }
+          break;
+
+        case 'broadcaster-left':
+          setStatus('off', 'Broadcaster has left.');
+          document.getElementById('video').srcObject = null;
+          document.getElementById('viewerMsg').textContent = 'Broadcaster has disconnected.';
+          document.getElementById('viewerMsg').classList.remove('hidden');
+          break;
+
+        case 'room-info':
+          // Update viewer count, etc.
+          break;
+      }
+    }
+
+    // --- Broadcaster ---
+    async function setupBroadcaster() {
+      setStatus('waiting', 'You are the broadcaster. Select your device.');
+      document.getElementById('broadcasterControls').classList.remove('hidden');
+      document.getElementById('shareLink').classList.remove('hidden');
+
+      // Enumerate video devices
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevices = devices.filter(d => d.kind === 'videoinput');
+      const select = document.getElementById('deviceSelect');
+      select.innerHTML = '';
+      videoDevices.forEach((d, i) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Camera ${i + 1}`;
+        select.appendChild(opt);
+      });
+
+      document.getElementById('startBtn').onclick = startBroadcast;
+    }
+
+    async function startBroadcast() {
+      const deviceId = document.getElementById('deviceSelect').value;
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: deviceId } },
+          audio: true
+        });
+
+        const video = document.getElementById('video');
+        video.srcObject = localStream;
+        video.muted = true; // Mute self
+
+        document.getElementById('startBtn').disabled = true;
+        document.getElementById('startBtn').textContent = 'Broadcasting...';
+        document.getElementById('deviceSelect').disabled = true;
+        setStatus('live', 'Live — Share the link for others to view');
+      } catch (err) {
+        setStatus('off', `Error: ${err.message}`);
+      }
+    }
+
+    async function createOfferForViewer(viewerId) {
+      const pc = new RTCPeerConnection(config);
+      peerConnections.set(viewerId, pc);
+
+      localStream.getTracks().forEach(track => {
+        pc.addTrack(track, localStream);
+      });
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) {
+          ws.send(JSON.stringify({
+            type: 'ice-candidate',
+            candidate: e.candidate,
+            viewerId
+          }));
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      ws.send(JSON.stringify({
+        type: 'offer',
+        sdp: offer.sdp,
+        viewerId
+      }));
+    }
+
+    // --- Viewer ---
+    let viewerPC = null;
+
+    function setupViewer() {
+      setStatus('waiting', 'Connected as viewer. Waiting for stream...');
+      document.getElementById('viewerMsg').classList.remove('hidden');
+      document.getElementById('video').muted = false;
+    }
+
+    async function handleOffer(msg) {
+      viewerPC = new RTCPeerConnection(config);
+
+      viewerPC.ontrack = (e) => {
+        const video = document.getElementById('video');
+        video.srcObject = e.streams[0];
+        video.muted = false;
+        document.getElementById('viewerMsg').classList.add('hidden');
+        setStatus('live', 'Receiving stethoscope stream');
+      };
+
+      viewerPC.onicecandidate = (e) => {
+        if (e.candidate) {
+          ws.send(JSON.stringify({
+            type: 'ice-candidate',
+            candidate: e.candidate
+          }));
+        }
+      };
+
+      await viewerPC.setRemoteDescription(new RTCSessionDescription({
+        type: 'offer',
+        sdp: msg.sdp
+      }));
+
+      const answer = await viewerPC.createAnswer();
+      await viewerPC.setLocalDescription(answer);
+      ws.send(JSON.stringify({
+        type: 'answer',
+        sdp: answer.sdp
+      }));
+    }
+
+    // --- Helpers ---
+    function setStatus(state, text) {
+      const el = document.getElementById('status');
+      el.innerHTML = `<span class="dot ${state}"></span> ${text}`;
+    }
+
+    function copyLink() {
+      const url = window.location.href;
+      navigator.clipboard.writeText(url).then(() => {
+        const el = document.getElementById('shareLink');
+        el.textContent = '✅ Link copied!';
+        el.classList.add('copied');
+        setTimeout(() => {
+          el.textContent = '📋 Click to copy share link';
+          el.classList.remove('copied');
+        }, 2000);
+      });
+    }
+
+    // --- Init ---
+    connect();
+  </script>
+</body>
+</html>
